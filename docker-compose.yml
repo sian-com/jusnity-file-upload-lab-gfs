@@ -1,4 +1,4 @@
-name: jusnity-lab-b2-15-main
+name: jusnity-lab-b2-15-solution
 
 services:
   db:
@@ -9,8 +9,10 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d course_portal"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d course_portal"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -22,9 +24,22 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # 設定漏れ（L3）：ゲートウェイを経由しないバックエンド直通ポートがホスト側に開いたまま。
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-18561}:8000"
+    # L2：ルートファイルシステムは読み取り専用。書き込めるのは下の2つの tmpfs だけで、どちらも実行禁止（noexec）。
+    read_only: true
+    tmpfs:
+      - /srv/lab_uploads:mode=0700,uid=10001,gid=10001,noexec,nosuid,nodev,size=64m
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=16m
+    # L3：capability をすべて外し、権限の昇格を禁じる。
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # L3：バックエンド直通ポートは廃止。ホストへの公開は gateway だけ。
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -34,3 +49,15 @@ services:
       - app
     ports:
       - "127.0.0.1:${LAB_PORT:-18560}:8080"
+    networks:
+      - edge
+      - frontend
+
+networks:
+  # ホストへの公開ポートを持つのは edge だけ。gateway だけが所属する。
+  edge:
+  # app と db が所属するネットワークは internal（外向きの経路を持たない）。
+  frontend:
+    internal: true
+  backend:
+    internal: true

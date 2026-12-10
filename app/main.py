@@ -1,35 +1,52 @@
-"""教材用の最小会員ポータル（脆弱版 main）。
+"""教材用の最小会員ポータル（修正版 solution）。
 
-公式発表にある「画像アップロード機能の不具合を悪用され、外部から不正なプログラムを
-設置・実行された」「サーバーのアクセス権限設定に不備があった」という構造を、架空
-データだけのローカル環境で安全に再現するための最小アプリ。
+main の4つの層を次のように直している。
+- L1 受付      ：拡張子の許可一覧・中身（マジックバイト）・大きさの上限を検査し、保存名をアプリ側で振り直す。
+- L2 保存・実行：プログラム領域の外の実行禁止領域（compose が noexec の tmpfs を重ねる）に保存し、
+                 配信は固定の画像 Content-Type ＋ nosniff。拡張子でサーバー側の処理に回す経路は無い。
+- L3 権限・構成：非 root で動き、DB は最小権限のロールで接続する（Dockerfile・db/init.sql・docker-compose.yml）。
+- L4 監視・記録：受理と拒否の両方を、中身やトークンを含めずに upload_audit_logs へ記録する。
 
-実在のプログラムやウェブシェルは一切含まない。アップロードされたファイルの中身は
-決して解釈・実行しない。「サーバーに置けたファイルが処理対象になってしまう」構造
-だけを、固定の無害な目印（LAB-EXEC-MARKER）で示す。
+アップロードされたファイルの中身は解釈も実行もしない。
 """
 import hashlib
+import logging
 import os
 import pathlib
+import re
+import uuid
+from typing import Optional
 
 import psycopg
 from fastapi import FastAPI, File, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-app = FastAPI(title="lab_course_portal (vulnerable)", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="lab_course_portal (hardened)", docs_url=None, redoc_url=None, openapi_url=None)
+logger = logging.getLogger("lab_course_portal")
 
 SERVICE_ID = "jusnity-course-portal-lab"
-VARIANT = "vulnerable-main"
-BASE_DIR = pathlib.Path(__file__).resolve().parent
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# 脆弱性（L2 保存・実行層）：アップロード先が、アプリが配信する公開領域の中にあり、
-# さらにプログラムと同じ /app の内側にある。
-UPLOAD_DIR = BASE_DIR / "public" / "uploads"
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+# L2：保存先はプログラム領域（/app）の外。
+UPLOAD_DIR = pathlib.Path("/srv/lab_uploads")
 
-# サーバーが「処理対象」とみなす拡張子（教材用の目印。実在の言語処理系では実行しない）。
-EXECUTABLE_SUFFIX = ".labx"
+# L1：受け付ける拡張子と、その拡張子で始まっているべき中身（マジックバイト）。
+ALLOWED_TYPES = {
+    ".png": ("image/png", (b"\x89PNG\r\n\x1a\n",)),
+    ".jpg": ("image/jpeg", (b"\xff\xd8\xff",)),
+    ".jpeg": ("image/jpeg", (b"\xff\xd8\xff",)),
+    ".gif": ("image/gif", (b"GIF87a", b"GIF89a")),
+}
+MAX_UPLOAD_BYTES = 1024 * 1024
+STORED_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(png|jpg|jpeg|gif)$")
+EVENT_KIND = "homework_image_upload"
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("database operation error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def get_conn() -> psycopg.Connection:
@@ -61,16 +78,49 @@ def current_member(request: Request):
     return {"member_id": row[0], "member_code": row[1]}
 
 
-def run_server_side_marker(path: pathlib.Path) -> str:
-    """教材用の無害な「実行」の目印。
+def safe_original_name(raw: Optional[str]) -> str:
+    """送られたファイル名を記録用に整える（パスを落とし、表示できない文字を除き、120字で切る）。"""
+    name = os.path.basename((raw or "").replace("\\", "/"))
+    name = "".join(ch for ch in name if ch.isprintable())
+    return name[:120]
 
-    ファイルの中身は解釈しない。サーバー上の処理対象になったことを示すため、固定の
-    文言・ファイルのバイト長・SHA-256・このプロセスの実行ユーザー番号だけを返す。
-    OS コマンドの実行・eval・中身による分岐は一切しない。
-    """
-    data = path.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    return f"LAB-EXEC-MARKER server-side-processed size={len(data)} sha256={digest} process_uid={os.getuid()}"
+
+def insert_audit(
+    cur: psycopg.Cursor,
+    actor_member_id: Optional[int],
+    decision: str,
+    reason: str,
+    original_name: Optional[str],
+    byte_size: Optional[int],
+    sha256_hex: Optional[str],
+    stored_name: Optional[str],
+) -> None:
+    # L4：記録するのは「誰が・何を・どう判定されたか」だけ。ファイルの中身とトークンは入れない。
+    cur.execute(
+        """
+        INSERT INTO upload_audit_logs
+            (actor_member_id, event_kind, decision, reason, original_name, byte_size, sha256_hex, stored_name)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (actor_member_id, EVENT_KIND, decision, reason, original_name, byte_size, sha256_hex, stored_name),
+    )
+
+
+def reject(
+    status_code: int,
+    reason: str,
+    actor_member_id: Optional[int] = None,
+    original_name: Optional[str] = None,
+    byte_size: Optional[int] = None,
+    sha256_hex: Optional[str] = None,
+) -> JSONResponse:
+    """拒否を1行記録してから、決まった形のエラーを返す。"""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            insert_audit(cur, actor_member_id, "rejected", reason, original_name, byte_size, sha256_hex, None)
+        conn.commit()
+    detail = "authentication_required" if reason == "unauthenticated" else reason
+    return JSONResponse(status_code=status_code, content={"detail": detail})
 
 
 @app.get("/health")
@@ -102,23 +152,48 @@ def index():
 async def upload_homework_image(request: Request, file: UploadFile = File(...)):
     member = current_member(request)
     if member is None:
-        return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-    # 脆弱性（L1 受付層）：拡張子・中身（マジックバイト）・大きさを一切検査せず、
-    # 送られたファイル名のまま公開領域へ保存する。
-    data = await file.read()
-    name = os.path.basename(file.filename or "")
-    if name in ("", ".", ".."):
-        name = "upload.bin"
-    (UPLOAD_DIR / name).write_bytes(data)
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO homework_submissions (member_id, stored_name, original_name, byte_size) VALUES (%s, %s, %s, %s)",
-                (member["member_id"], name, name, len(data)),
-            )
-        conn.commit()
-    # 記録の欠落（L4 監視・記録層）：受付も拒否も upload_audit_logs に残さない。
-    return {"status": "stored", "name": name, "url": f"/uploads/{name}"}
+        return reject(401, "unauthenticated")
+    actor = member["member_id"]
+    original_name = safe_original_name(file.filename)
+
+    # L1：大きさの上限。上限より1バイトだけ多く読み、超えていたらそこで拒否する。
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        return reject(413, "file_too_large", actor, original_name, len(data))
+    if len(data) == 0:
+        return reject(400, "empty_file", actor, original_name, 0)
+    digest = hashlib.sha256(data).hexdigest()
+
+    # L1：拡張子は最後の1つだけを見て、許可一覧と照らす（photo.png.labx は .labx として拒否）。
+    ext = pathlib.PurePosixPath(original_name).suffix.lower()
+    if ext not in ALLOWED_TYPES:
+        return reject(415, "extension_not_allowed", actor, original_name, len(data), digest)
+
+    # L1：送られてきた Content-Type は信じず、中身の先頭（マジックバイト）が拡張子の種類と合うかを見る。
+    _media_type, magics = ALLOWED_TYPES[ext]
+    if not any(data.startswith(magic) for magic in magics):
+        return reject(415, "content_mismatch", actor, original_name, len(data), digest)
+
+    # L1：保存名はアプリが振り直す（送られた名前は記録にだけ残す）。
+    stored_name = f"{uuid.uuid4().hex}{ext}"
+    path = UPLOAD_DIR / stored_name
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    try:
+        # 提出の登録と L4 の記録を同じトランザクションで書く。どちらかが失敗したらファイルも残さない。
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO homework_submissions (member_id, stored_name, original_name, byte_size) VALUES (%s, %s, %s, %s)",
+                    (actor, stored_name, original_name, len(data)),
+                )
+                insert_audit(cur, actor, "accepted", "ok", original_name, len(data), digest, stored_name)
+            conn.commit()
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return {"status": "stored", "name": stored_name, "url": f"/uploads/{stored_name}"}
 
 
 @app.get("/member/homework")
@@ -141,11 +216,21 @@ def list_my_homework(request: Request):
 
 @app.get("/uploads/{name}")
 def serve_upload(name: str):
-    # 脆弱性（L2 保存・実行層）：公開領域に置かれたファイルを配信するとき、処理対象の
-    # 拡張子ならサーバー側の処理（教材用の無害な目印）を走らせてしまう。
-    path = UPLOAD_DIR / os.path.basename(name)
+    # L2：アプリが振った保存名の形だけを配信する。それ以外の名前（.labx など）は、
+    # 保存先に実在していても 404。拡張子でサーバー側の処理に回す経路は無い。
+    if not STORED_NAME_RE.fullmatch(name):
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    path = UPLOAD_DIR / name
     if not path.is_file():
         return JSONResponse(status_code=404, content={"error": "not_found"})
-    if path.suffix == EXECUTABLE_SUFFIX:
-        return PlainTextResponse(run_server_side_marker(path))
-    return FileResponse(path)
+    media_type = ALLOWED_TYPES[pathlib.PurePosixPath(name).suffix][0]
+    return Response(
+        content=path.read_bytes(),
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Content-Disposition": f'inline; filename="{name}"',
+            "Cache-Control": "private, no-store",
+        },
+    )

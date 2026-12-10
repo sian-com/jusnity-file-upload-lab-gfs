@@ -1,7 +1,10 @@
--- 教材用の最小スキーマ（脆弱版 main）。データはすべて架空。
+-- 教材用の最小スキーマ（修正版 solution）。データはすべて架空。
 
--- 設定不備（L3）：アプリ接続ロールが SUPERUSER。画像アップロード機能に要らない表まで読める。
-CREATE ROLE course_app LOGIN SUPERUSER PASSWORD 'course_app_demo_pass';
+-- L3：アプリ接続ロールは最小権限。権限は表を作ったあとで必要な分だけ与える。
+CREATE ROLE course_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD 'course_app_demo_pass';
+
+REVOKE ALL ON DATABASE course_portal FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 
 CREATE TABLE members (
     member_id          INTEGER PRIMARY KEY,
@@ -57,18 +60,20 @@ CREATE TABLE system_admin_secrets (
     secret_value TEXT NOT NULL
 );
 
--- 記録の欠落（L4）：表はあるが、アプリは受付・拒否のどちらも書き込まない。
+-- L4：アップロードの受理と拒否の記録。アプリは追記（INSERT）だけできる。
 CREATE TABLE upload_audit_logs (
     log_id          SERIAL PRIMARY KEY,
     logged_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     actor_member_id INTEGER,
-    event_kind      TEXT NOT NULL,
-    decision        TEXT NOT NULL,
-    reason          TEXT NOT NULL,
-    original_name   TEXT,
-    byte_size       INTEGER,
-    sha256_hex      TEXT,
-    stored_name     TEXT
+    event_kind      TEXT NOT NULL CHECK (event_kind = 'homework_image_upload'),
+    decision        TEXT NOT NULL CHECK (decision IN ('accepted', 'rejected')),
+    reason          TEXT NOT NULL CHECK (reason IN (
+                        'ok', 'unauthenticated', 'file_too_large', 'empty_file',
+                        'extension_not_allowed', 'content_mismatch')),
+    original_name   TEXT CHECK (original_name IS NULL OR char_length(original_name) <= 120),
+    byte_size       INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+    sha256_hex      TEXT CHECK (sha256_hex IS NULL OR sha256_hex ~ '^[0-9a-f]{64}$'),
+    stored_name     TEXT CHECK (stored_name IS NULL OR stored_name ~ '^[0-9a-f]{32}\.(png|jpg|jpeg|gif)$')
 );
 
 INSERT INTO members (member_id, member_code, full_name, email, phone, address, password_protected, member_status) VALUES
@@ -99,3 +104,16 @@ INSERT INTO billing_transfer_results (transfer_id, member_id, bank_name, branch_
 INSERT INTO system_admin_secrets (secret_name, secret_value) VALUES
     ('backup_passphrase', 'demo-backup-passphrase-not-real'),
     ('ops_console_note',  'demo-ops-console-note-not-real');
+
+-- L3：画像アップロード機能に要る分だけを与える。
+--   ・members は会員の特定に要る3列だけ（氏名・連絡先・住所・パスワードに関する値は読めない）
+--   ・identity_documents / billing_transfer_results / system_admin_secrets には何も与えない
+--   ・upload_audit_logs は INSERT だけ（読む・書き換える・消すはできない）
+GRANT CONNECT ON DATABASE course_portal TO course_app;
+GRANT USAGE ON SCHEMA public TO course_app;
+GRANT SELECT (member_id, member_code, member_status) ON members TO course_app;
+GRANT SELECT ON member_tokens TO course_app;
+GRANT SELECT, INSERT ON homework_submissions TO course_app;
+GRANT USAGE ON SEQUENCE homework_submissions_submission_id_seq TO course_app;
+GRANT INSERT ON upload_audit_logs TO course_app;
+GRANT USAGE ON SEQUENCE upload_audit_logs_log_id_seq TO course_app;
