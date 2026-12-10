@@ -425,17 +425,22 @@ if [[ "$direct_rc" -ne 7 ]]; then
 fi
 
 # (b) アプリ本体（PID 1）は root 以外で動き、capability を持たず、権限の昇格が禁じられている。
+#     非 root のプロセスは cap_drop が無くても CapEff・CapPrm が 0 になるので、この2つでは cap_drop: ALL の有無を
+#     区別できない。cap_drop の有無は上限の集合（CapBnd）に出る。CapInh・CapAmb も含めて5つすべてが 0 であることを見る。
 if ! proc_out="$(docker compose exec -T app python3 -c '
 fields = {}
 for line in open("/proc/1/status"):
     key, _, value = line.partition(":")
     fields[key] = value.split()
-print(",".join(fields["Uid"]), fields["CapEff"][0], fields["CapPrm"][0], fields["NoNewPrivs"][0])
+caps = " ".join(name + "=" + fields[name][0] for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))
+print("uid=" + ",".join(fields["Uid"]), caps, "NoNewPrivs=" + fields["NoNewPrivs"][0])
 ')"; then
   fail "could not read /proc/1/status in the app container"
 fi
-if [[ "$proc_out" != "10001,10001,10001,10001 0000000000000000 0000000000000000 1" ]]; then
-  fail "PID 1 is not the unprivileged app user without capabilities: '${proc_out}'"
+zero_caps="0000000000000000"
+want_proc="uid=10001,10001,10001,10001 CapInh=${zero_caps} CapPrm=${zero_caps} CapEff=${zero_caps} CapBnd=${zero_caps} CapAmb=${zero_caps} NoNewPrivs=1"
+if [[ "$proc_out" != "$want_proc" ]]; then
+  fail "PID 1 is not the unprivileged app user with every capability set (incl. the bounding set) empty: '${proc_out}'"
 fi
 
 # (c) 架空の本人確認画像：持ち主（uid 10002）には6件見えるが、アプリの実行ユーザーからは一覧も中身も読めない。
@@ -606,7 +611,7 @@ set -e
 if [[ "$gw_db_rc" -eq 0 || "$gw_dns_rc" -eq 0 ]]; then
   fail "gateway can resolve or reach db:5432 (nc rc=${gw_db_rc}, getent rc=${gw_dns_rc})"
 fi
-echo "PASS [3]: only 127.0.0.1:${PORT} is published; PID 1 is uid 10001 with no capabilities; identity images closed to it; DB role least-privileged; app/db have no outbound route."
+echo "PASS [3]: only 127.0.0.1:${PORT} is published; PID 1 is uid 10001 with no capabilities (bounding set empty); identity images closed to it; DB role least-privileged; app/db have no outbound route."
 
 echo "=== [4] Layer 4 (monitoring & records): one audit row per upload that reached the app, in order ==="
 docker compose exec -T db psql -U postgres -d course_portal -t -A \
