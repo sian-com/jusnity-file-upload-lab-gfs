@@ -3,12 +3,15 @@ name: jusnity-lab-b2-15-solution
 services:
   db:
     image: postgres:16-alpine
+    # L3：接続規則（db/pg_hba.conf）で、管理者 postgres のネットワーク越しのログインを拒否する。
+    command: ["postgres", "-c", "hba_file=/etc/postgresql/lab_pg_hba.conf"]
     environment:
       POSTGRES_DB: course_portal
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/pg_hba.conf:/etc/postgresql/lab_pg_hba.conf:ro
     networks:
       - backend
     healthcheck:
@@ -24,7 +27,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # L2：ルートファイルシステムは読み取り専用。書き込めるのは下の2つの tmpfs だけで、どちらも実行禁止（noexec）。
+    # L2：ルートファイルシステムは読み取り専用。下の2つの tmpfs も実行禁止（noexec）。
+    #     ほかに書けるのは Docker が既定で付ける /dev/shm と /dev/mqueue だけで、どちらも noexec（verify_fixed.sh で全部を列挙して確かめる）。
     read_only: true
     tmpfs:
       - /srv/lab_uploads:mode=0700,uid=10001,gid=10001,noexec,nosuid,nodev,size=64m

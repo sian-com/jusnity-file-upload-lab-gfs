@@ -35,6 +35,12 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
+# HTTP で話す相手（127.0.0.1:${PORT}）と、docker compose exec で調べる相手が同じ Compose プロジェクトであること。
+# 別のコピーや別のプロジェクトが同じポートにいると、HTTP の結果と中身の検査が食い違うので、ここで止める。
+if ! gw_port="$(docker compose port gateway 8080 2>/dev/null)" || [[ "$gw_port" != "127.0.0.1:${PORT}" ]]; then
+  fail "this Compose project does not publish gateway:8080 on 127.0.0.1:${PORT} (got '${gw_port:-none}'); check COMPOSE_PROJECT_NAME and LAB_PORT"
+fi
+
 # 検査に使う無害なファイルを作る。
 python3 - "$TMP_DIR" <<'PY'
 import pathlib, struct, sys, zlib
@@ -83,13 +89,19 @@ fi
 
 # upload <token or -> <local file> <file name to send> : 結果は UP_CODE と $TMP_DIR/up.json
 upload() {
+  upload_form "$1" -F "file=@$2;filename=$3"
+}
+
+# upload_form <token or -> <curl のフォーム指定...> : ファイル部分の無い送信など、形を変えた送信に使う。
+upload_form() {
   local args=(-s -o "$TMP_DIR/up.json" -w '%{http_code}' -m 30)
   if [[ "$1" != "-" ]]; then
     args+=(-H "Authorization: Bearer $1")
   fi
+  shift
   : > "$TMP_DIR/up.json"
-  if ! UP_CODE="$(curl "${args[@]}" -F "file=@$2;filename=$3" "${BASE_URL}/member/homework/image")"; then
-    fail "upload request for $3 did not complete"
+  if ! UP_CODE="$(curl "${args[@]}" "$@" "${BASE_URL}/member/homework/image")"; then
+    fail "upload request ($*) did not complete"
   fi
 }
 
@@ -142,7 +154,8 @@ upload tok_member_hana "$TMP_DIR/ok.jpg" "PHOTO.JPG";         expect_accept jpg 
 upload tok_member_taro "$TMP_DIR/limit.png" "exact_limit.png"; expect_accept limit png
 upload tok_member_taro "$TMP_DIR/ok.gif" "anim.gif";          expect_accept gif gif
 
-# 拒否：処理対象の拡張子、二重拡張子、拡張子なし、中身が画像でない、拡張子と中身の不一致、上限+1、空、未認証、無効トークン。
+# 拒否：処理対象の拡張子、二重拡張子、拡張子なし、中身が画像でない、拡張子と中身の不一致、上限+1、空、
+#       ファイル部分なし、ファイル部分が2つ、ファイル名にトークンを入れた .labx、未認証、無効トークン。
 upload tok_member_taro "$TMP_DIR/probe.txt" "demo_probe.labx";   expect_reject "labx suffix" 415 extension_not_allowed
 upload tok_member_taro "$TMP_DIR/ok.png" "photo.png.labx";       expect_reject "double extension" 415 extension_not_allowed
 upload tok_member_taro "$TMP_DIR/ok.png" "homework";             expect_reject "no extension" 415 extension_not_allowed
@@ -150,6 +163,10 @@ upload tok_member_taro "$TMP_DIR/probe.txt" "not_an_image.png";  expect_reject "
 upload tok_member_taro "$TMP_DIR/ok.png" "mismatch.gif";         expect_reject "png bytes named .gif" 415 content_mismatch
 upload tok_member_taro "$TMP_DIR/over.png" "over_limit.png";     expect_reject "limit + 1 byte" 413 file_too_large
 upload tok_member_taro "$TMP_DIR/empty.png" "empty.png";         expect_reject "empty file" 400 empty_file
+upload_form tok_member_taro -F "note=lab-no-file-part";          expect_reject "no file part" 400 missing_file
+upload_form tok_member_taro -F "file=@$TMP_DIR/ok.png;filename=two_a.png" -F "file=@$TMP_DIR/ok.png;filename=two_b.png"
+expect_reject "two file parts" 400 malformed_request
+upload tok_member_taro "$TMP_DIR/probe.txt" "tok_member_taro.labx"; expect_reject "token in file name" 415 extension_not_allowed
 upload - "$TMP_DIR/ok.png" "homework_ok.png";                    expect_reject "no token" 401 authentication_required
 upload invalid_token_xyz "$TMP_DIR/ok.png" "homework_ok.png";    expect_reject "invalid token" 401 authentication_required
 
@@ -163,7 +180,7 @@ if ! grep -q "413 Request Entity Too Large" "$TMP_DIR/up.json"; then
 fi
 
 # 拒否されたファイルは、送った名前では取れない。
-for rejected in demo_probe.labx photo.png.labx not_an_image.png mismatch.gif over_limit.png; do
+for rejected in demo_probe.labx photo.png.labx not_an_image.png mismatch.gif over_limit.png tok_member_taro.labx; do
   code="$(curl -s -o "$TMP_DIR/rej.json" -w '%{http_code}' -m 5 "${BASE_URL}/uploads/${rejected}")"
   if [[ "$code" != "404" ]]; then
     fail "expected 404 for rejected file /uploads/${rejected}, got ${code}"
@@ -190,14 +207,14 @@ for label, got, code, want in (("taro", taro, "M-1001", want_taro), ("hana", han
     if tail != want:
         sys.exit(f"FAIL: {label} homework list does not end with this run's accepted uploads\n  want: {want}\n  got : {tail}")
     for x in got["items"][-len(want):]:
-        if x.get("url") != f"/uploads/{x['stored_name']}":
-            sys.exit(f"FAIL: {label} list item has unexpected url {x}")
+        if x.get("url") != f"/uploads/{x['stored_name']}" or x.get("available") is not True:
+            sys.exit(f"FAIL: {label} list item has unexpected url/available {x}")
 PY
 code="$(curl -s -o "$TMP_DIR/list_none.json" -w '%{http_code}' -m 5 "${BASE_URL}/member/homework")"
 if [[ "$code" != "401" ]]; then
   fail "expected 401 for the homework list without a token, got ${code}"
 fi
-echo "PASS [1]: 4 valid images accepted under regenerated names; 9 invalid uploads rejected by the app and 1 by the gateway; lists intact."
+echo "PASS [1]: 4 valid images accepted under regenerated names; 12 invalid uploads rejected by the app and 1 by the gateway; lists intact."
 
 echo "=== [2] Layer 2 (storage & execution): outside the program area, never processed, noexec, fixed image type + nosniff ==="
 # (a) 受理した画像は、固定の画像 Content-Type ＋ nosniff で、送ったバイト列のまま返る。
@@ -232,7 +249,7 @@ planted_png="00000000000000000000000000000000.png"
 cleanup_probes() {
   docker compose exec -T -u "$pid1_uid" app rm -f \
     "${UPLOAD_DIR}/planted_probe.labx" "${UPLOAD_DIR}/${planted_png}" \
-    "${UPLOAD_DIR}/lab_exec_probe.sh" "/tmp/lab_exec_probe.sh" >/dev/null 2>&1 || true
+    "${UPLOAD_DIR}/lab_exec_probe.sh" "/tmp/lab_exec_probe.sh" "${UPLOAD_DIR}/lab_fill.bin" >/dev/null 2>&1 || true
 }
 trap 'cleanup_probes; rm -rf "$TMP_DIR"' EXIT
 cleanup_probes
@@ -376,7 +393,94 @@ print(" ".join(results))
   fi
 done
 cleanup_probes
-echo "PASS [2]: images served byte-for-byte as image/* + nosniff; planted files never processed; ${UPLOAD_DIR} and /tmp are noexec tmpfs; root filesystem is read-only."
+
+# (g) アプリ用のユーザー（uid 10001。PID 1 がこのユーザーであることは [3] で確かめる）が新しいファイルを作れる場所を、
+#     マウントの一覧から全部数える。作れるのは保存先・/tmp と、Docker が既定で付ける /dev/shm・/dev/mqueue だけで、
+#     どれも noexec であること（uid を固定するのは、root で動かす L3 の戻りを [3] で検出し、層ごとの検査を独立させるため）。
+if ! writable_out="$(docker compose exec -T -u 10001 app python3 -c '
+import os
+seen = []
+for line in open("/proc/mounts"):
+    _dev, mp, _fs, opts = line.split()[:4]
+    if "rw" not in opts.split(",") or not os.path.isdir(mp) or os.path.islink(mp):
+        continue
+    probe = os.path.join(mp, ".lab_write_probe_%d" % os.getpid())
+    try:
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        continue
+    os.close(fd)
+    os.unlink(probe)
+    seen.append(mp + ("=noexec" if "noexec" in opts.split(",") else "=EXEC"))
+print(" ".join(sorted(seen)))
+')"; then
+  fail "could not enumerate writable mounts as uid 10001"
+fi
+want_writable="/dev/mqueue=noexec /dev/shm=noexec /srv/lab_uploads=noexec /tmp=noexec"
+if [[ "$writable_out" != "$want_writable" ]]; then
+  fail "writable places for uid 10001: got '${writable_out}', want '${want_writable}'"
+fi
+
+# (h) 保存先が満杯（ENOSPC）でも、途中まで書いたファイルを残さず、503 で拒否して記録する。片付けたら元どおり受理する。
+if ! fill_out="$(docker compose exec -T -u "$pid1_uid" app python3 -c '
+import errno
+try:
+    with open("/srv/lab_uploads/lab_fill.bin", "wb") as fh:
+        while True:
+            fh.write(b"\0" * 65536)
+            fh.flush()
+except OSError as exc:
+    print(errno.errorcode.get(exc.errno, str(exc.errno)))
+')" || [[ "$fill_out" != "ENOSPC" ]]; then
+  fail "could not fill ${UPLOAD_DIR} up to ENOSPC: '${fill_out:-}'"
+fi
+list_uploads() {
+  docker compose exec -T -u "$pid1_uid" app python3 -c 'import os; print(" ".join(sorted(os.listdir("/srv/lab_uploads"))))'
+}
+before_full="$(list_uploads)"
+upload tok_member_taro "$TMP_DIR/ok.png" "while_full.png"; expect_reject "storage full" 503 storage_unavailable
+after_full="$(list_uploads)"
+cleanup_probes
+if [[ -z "$before_full" || "$before_full" != "$after_full" ]]; then
+  fail "a partial file was left in ${UPLOAD_DIR} after the storage-full rejection (before='${before_full}' after='${after_full}')"
+fi
+upload tok_member_taro "$TMP_DIR/ok.png" "after_full.png"; expect_accept recover png
+
+# (i) app を再起動すると tmpfs の画像は消え、提出の記録は残る。一覧は実体の無い提出を available=false・url=null で返す。
+if ! docker compose restart app >/dev/null 2>&1; then
+  fail "could not restart the app container"
+fi
+restart_ok=0
+for _ in $(seq 1 30); do
+  if curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null | grep -q '"hardened-solution"'; then
+    restart_ok=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$restart_ok" -ne 1 ]]; then
+  fail "the app did not become ready again after a restart"
+fi
+curl -s -o "$TMP_DIR/list_after_restart.json" -m 5 -H "Authorization: Bearer tok_member_taro" "${BASE_URL}/member/homework"
+python3 - "$TMP_DIR" <<'PY'
+import json, pathlib, sys
+tmp = pathlib.Path(sys.argv[1])
+got = json.loads((tmp / "list_after_restart.json").read_text(encoding="utf-8"))
+items = {x.get("stored_name"): x for x in got.get("items", [])}
+for label in ("png", "limit", "gif", "recover"):
+    name = (tmp / f"name_{label}").read_text(encoding="utf-8")
+    x = items.get(name)
+    if x is None:
+        sys.exit(f"FAIL: submission {name} disappeared from the list after a restart")
+    if x.get("available") is not False or x.get("url") is not None:
+        sys.exit(f"FAIL: list still offers a URL for an image lost on restart: {x}")
+PY
+stored_gone="$(cat "$TMP_DIR/name_png")"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "${BASE_URL}/uploads/${stored_gone}")"
+if [[ "$code" != "404" ]]; then
+  fail "expected 404 for an image lost on restart, got ${code}"
+fi
+echo "PASS [2]: images served byte-for-byte as image/* + nosniff; planted files never processed; only noexec places are writable; read-only root; storage-full rejected without partial files; images lost on restart are marked unavailable."
 
 echo "=== [3] Layer 3 (privilege & configuration): ports, non-root, identity images, DB least privilege, network ==="
 db_cid="$(docker compose ps -q db)"
@@ -542,6 +646,28 @@ then
   fail "DB least-privilege probe failed"
 fi
 
+# (d2) 管理者ロール postgres は、compose に書いてある固定パスワードを知っていても、app の位置からは入れない。
+#      対照：同じパスワードで db コンテナの中（127.0.0.1）からは入れる（パスワードの誤りで落ちているのではない）。
+if ! admin_local="$(docker compose exec -T -e PGPASSWORD=demo_pg_root_pass_change_me db psql -w -h 127.0.0.1 -U postgres -d course_portal -t -A -c 'SELECT 1')" || [[ "$admin_local" != "1" ]]; then
+  fail "control check failed: the admin role cannot log in from inside the db container (the next check would prove nothing)"
+fi
+if ! admin_probe="$(docker compose exec -T -u "$pid1_uid" app python3 -c '
+import psycopg
+out = []
+for label, password in (("known_password", "demo_pg_root_pass_change_me"), ("no_password", "")):
+    try:
+        with psycopg.connect(host="db", port=5432, dbname="course_portal", user="postgres", password=password, connect_timeout=5):
+            out.append(label + "=CONNECTED")
+    except psycopg.OperationalError as exc:
+        out.append(label + ("=HBA_REJECT" if "pg_hba.conf rejects connection" in str(exc) else "=OTHER:" + str(exc).strip().splitlines()[-1][:80]))
+print(" ".join(out))
+')"; then
+  fail "admin login probe did not complete in the app container"
+fi
+if [[ "$admin_probe" != "known_password=HBA_REJECT no_password=HBA_REJECT" ]]; then
+  fail "the admin role is reachable from the app container: '${admin_probe}'"
+fi
+
 # (e) ネットワーク：app と db は internal なネットワークだけに所属し、外向きの経路を持たない。gateway から db へは届かない。
 python3 - "$app_cid" "$db_cid" "$gw_cid" <<'PY'
 import json, subprocess, sys
@@ -581,7 +707,7 @@ if any(r[1] == "00000000" and r[7] == "00000000" for r in rows):
     fail "${svc} has a default route (outbound path)"
   fi
 done
-# 実測：文書用アドレス（RFC 5737 の 192.0.2.1。実在の相手はいない）への接続が、待たずに「経路なし」で失敗する。
+# 実測：文書用アドレス（RFC 5737 の 192.0.2.1。実在の相手はいない）への接続が、待たずに経路なし（ENETUNREACH）で失敗する。
 if ! egress_out="$(docker compose exec -T app python3 -c '
 import errno, socket
 s = socket.socket()
@@ -602,6 +728,9 @@ fi
 if ! docker compose exec -T gateway nc -z -w 2 app 8000; then
   fail "control check failed: gateway cannot reach app:8000 (the next check would prove nothing)"
 fi
+if ! docker compose exec -T gateway getent hosts app >/dev/null; then
+  fail "control check failed: gateway cannot resolve app with getent (the db lookup below would prove nothing)"
+fi
 set +e
 docker compose exec -T gateway nc -z -w 2 db 5432 >/dev/null 2>&1
 gw_db_rc=$?
@@ -611,7 +740,7 @@ set -e
 if [[ "$gw_db_rc" -eq 0 || "$gw_dns_rc" -eq 0 ]]; then
   fail "gateway can resolve or reach db:5432 (nc rc=${gw_db_rc}, getent rc=${gw_dns_rc})"
 fi
-echo "PASS [3]: only 127.0.0.1:${PORT} is published; PID 1 is uid 10001 with no capabilities (bounding set empty); identity images closed to it; DB role least-privileged; app/db have no outbound route."
+echo "PASS [3]: only 127.0.0.1:${PORT} is published; PID 1 is uid 10001 with no capabilities (bounding set empty); identity images closed to it; DB role least-privileged; admin role unreachable from app; app/db have no outbound route."
 
 echo "=== [4] Layer 4 (monitoring & records): one audit row per upload that reached the app, in order ==="
 docker compose exec -T db psql -U postgres -d course_portal -t -A \
@@ -648,8 +777,13 @@ expected = [
     (1, K, "rejected", "content_mismatch", "mismatch.gif", size("ok.png"), sha("ok.png"), None),
     (1, K, "rejected", "file_too_large", "over_limit.png", limit + 1, None, None),
     (1, K, "rejected", "empty_file", "empty.png", 0, None, None),
+    (1, K, "rejected", "missing_file", None, None, None, None),
+    (1, K, "rejected", "malformed_request", None, None, None, None),
+    (1, K, "rejected", "extension_not_allowed", "[token].labx", size("probe.txt"), sha("probe.txt"), None),
     (None, K, "rejected", "unauthenticated", None, None, None, None),
     (None, K, "rejected", "unauthenticated", None, None, None, None),
+    (1, K, "rejected", "storage_unavailable", "while_full.png", size("ok.png"), sha("ok.png"), None),
+    (1, K, "accepted", "ok", "after_full.png", size("ok.png"), sha("ok.png"), name("recover")),
 ]
 actual = [
     (r["actor_member_id"], r["event_kind"], r["decision"], r["reason"], r["original_name"], r["byte_size"], r["sha256_hex"], r["stored_name"])
@@ -668,7 +802,7 @@ for secret in ("tok_member_", "invalid_token_xyz", "LAB HARMLESS PROBE", "Bearer
     if secret in raw:
         sys.exit(f"FAIL: token or file content '{secret}' leaked into upload_audit_logs")
 
-print(f"PASS [4]: all {len(actual)} uploads that reached the app matched 1-to-1 in upload_audit_logs (4 accepted, 9 rejected) with no token or file content.")
+print(f"PASS [4]: all {len(actual)} uploads that reached the app matched 1-to-1 in upload_audit_logs (5 accepted, 13 rejected) with no token or file content.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

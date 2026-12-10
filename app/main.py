@@ -4,8 +4,10 @@ main の4つの層を次のように直している。
 - L1 受付      ：拡張子の許可一覧・中身（マジックバイト）・大きさの上限を検査し、保存名をアプリ側で振り直す。
 - L2 保存・実行：プログラム領域の外の実行禁止領域（compose が noexec の tmpfs を重ねる）に保存し、
                  配信は固定の画像 Content-Type ＋ nosniff。拡張子でサーバー側の処理に回す経路は無い。
-- L3 権限・構成：非 root で動き、DB は最小権限のロールで接続する（Dockerfile・db/init.sql・docker-compose.yml）。
-- L4 監視・記録：受理と拒否の両方を、中身やトークンを含めずに upload_audit_logs へ記録する。
+- L3 権限・構成：非 root で動き、DB は最小権限のロールで接続する。管理者ロールはネットワーク越しに使えない
+                 （Dockerfile・db/init.sql・db/pg_hba.conf・docker-compose.yml）。
+- L4 監視・記録：受理と拒否の両方（入力の形の誤り・保存の失敗を含む）を、ファイルの中身と
+                 その要求のトークンを含めずに upload_audit_logs へ記録する。
 
 アップロードされたファイルの中身は解釈も実行もしない。
 """
@@ -18,8 +20,9 @@ import uuid
 from typing import Optional
 
 import psycopg
-from fastapi import FastAPI, File, Request, UploadFile
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
+from starlette.datastructures import UploadFile
 
 app = FastAPI(title="lab_course_portal (hardened)", docs_url=None, redoc_url=None, openapi_url=None)
 logger = logging.getLogger("lab_course_portal")
@@ -53,13 +56,21 @@ def get_conn() -> psycopg.Connection:
     return psycopg.connect(DATABASE_URL)
 
 
-def current_member(request: Request):
-    """固定デモトークンからログイン済みの会員を引く。無ければ None。"""
+def presented_token(request: Request) -> str:
+    """Authorization ヘッダーの Bearer トークン（形がおかしければ空文字）。"""
     auth = request.headers.get("authorization", "")
     if not auth.lower().startswith("bearer "):
-        return None
+        return ""
     token = auth[7:].strip()
-    if not token or len(token) > 128:
+    if len(token) > 128:
+        return ""
+    return token
+
+
+def current_member(request: Request):
+    """固定デモトークンからログイン済みの会員を引く。無ければ None。"""
+    token = presented_token(request)
+    if not token:
         return None
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -78,10 +89,16 @@ def current_member(request: Request):
     return {"member_id": row[0], "member_code": row[1]}
 
 
-def safe_original_name(raw: Optional[str]) -> str:
-    """送られたファイル名を記録用に整える（パスを落とし、表示できない文字を除き、120字で切る）。"""
+def safe_original_name(raw: Optional[str], token: str) -> str:
+    """送られたファイル名を記録用に整える。
+
+    ファイル名は送り手が自由に決められる値なので、パスを落とし、表示できない文字を除き、
+    その要求のトークンと同じ文字列（大文字小文字を問わない）を [token] に置き換えてから、120字で切る。
+    """
     name = os.path.basename((raw or "").replace("\\", "/"))
     name = "".join(ch for ch in name if ch.isprintable())
+    if token:
+        name = re.sub(re.escape(token), "[token]", name, flags=re.IGNORECASE)
     return name[:120]
 
 
@@ -95,7 +112,7 @@ def insert_audit(
     sha256_hex: Optional[str],
     stored_name: Optional[str],
 ) -> None:
-    # L4：記録するのは「誰が・何を・どう判定されたか」だけ。ファイルの中身とトークンは入れない。
+    # L4：記録するのは誰が・何を・どう判定されたかだけ。ファイルの中身とその要求のトークンは入れない。
     cur.execute(
         """
         INSERT INTO upload_audit_logs
@@ -149,15 +166,29 @@ def index():
 
 
 @app.post("/member/homework/image")
-async def upload_homework_image(request: Request, file: UploadFile = File(...)):
+async def upload_homework_image(request: Request):
     member = current_member(request)
     if member is None:
         return reject(401, "unauthenticated")
-    actor = member["member_id"]
-    original_name = safe_original_name(file.filename)
+    # L4：本文は自分で読む。ファイル部分が無い・multipart として読めないといった入力の形の誤りも、
+    #     フレームワークの入力検証（422）に任せず、ここで拒否として記録する。
+    try:
+        form = await request.form(max_files=1, max_fields=10)
+    except Exception:
+        return reject(400, "malformed_request", member["member_id"])
+    try:
+        return await handle_upload(member["member_id"], presented_token(request), form.get("file"))
+    finally:
+        await form.close()
+
+
+async def handle_upload(actor: int, token: str, upload) -> object:
+    if not isinstance(upload, UploadFile):
+        return reject(400, "missing_file", actor)
+    original_name = safe_original_name(upload.filename, token)
 
     # L1：大きさの上限。上限より1バイトだけ多く読み、超えていたらそこで拒否する。
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    data = await upload.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         return reject(413, "file_too_large", actor, original_name, len(data))
     if len(data) == 0:
@@ -177,9 +208,15 @@ async def upload_homework_image(request: Request, file: UploadFile = File(...)):
     # L1：保存名はアプリが振り直す（送られた名前は記録にだけ残す）。
     stored_name = f"{uuid.uuid4().hex}{ext}"
     path = UPLOAD_DIR / stored_name
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
+    # 保存先が満杯（ENOSPC）などで書けなかったら、途中まで書いたファイルを消し、拒否として記録して 503 を返す。
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except OSError as exc:
+        path.unlink(missing_ok=True)
+        logger.error("upload storage error: errno=%s", exc.errno)
+        return reject(503, "storage_unavailable", actor, original_name, len(data), digest)
     try:
         # 提出の登録と L4 の記録を同じトランザクションで書く。どちらかが失敗したらファイルも残さない。
         with get_conn() as conn:
@@ -207,10 +244,16 @@ def list_my_homework(request: Request):
                 "SELECT submission_id, stored_name, byte_size FROM homework_submissions WHERE member_id = %s ORDER BY submission_id",
                 (member["member_id"],),
             )
-            items = [
-                {"submission_id": r[0], "stored_name": r[1], "byte_size": r[2], "url": f"/uploads/{r[1]}"}
-                for r in cur.fetchall()
-            ]
+            rows = cur.fetchall()
+    # 画像は tmpfs にあるので、app を作り直す・再起動すると消える（提出の記録は DB に残る）。
+    # 実体が無い提出は available=false・url=null として返し、取れない URL を見せない。
+    items = []
+    for r in rows:
+        available = STORED_NAME_RE.fullmatch(r[1]) is not None and (UPLOAD_DIR / r[1]).is_file()
+        items.append({
+            "submission_id": r[0], "stored_name": r[1], "byte_size": r[2],
+            "available": available, "url": f"/uploads/{r[1]}" if available else None,
+        })
     return {"member_code": member["member_code"], "items": items}
 
 

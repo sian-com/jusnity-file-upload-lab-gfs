@@ -68,8 +68,9 @@ CREATE TABLE upload_audit_logs (
     event_kind      TEXT NOT NULL CHECK (event_kind = 'homework_image_upload'),
     decision        TEXT NOT NULL CHECK (decision IN ('accepted', 'rejected')),
     reason          TEXT NOT NULL CHECK (reason IN (
-                        'ok', 'unauthenticated', 'file_too_large', 'empty_file',
-                        'extension_not_allowed', 'content_mismatch')),
+                        'ok', 'unauthenticated', 'malformed_request', 'missing_file',
+                        'file_too_large', 'empty_file', 'extension_not_allowed',
+                        'content_mismatch', 'storage_unavailable')),
     original_name   TEXT CHECK (original_name IS NULL OR char_length(original_name) <= 120),
     byte_size       INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
     sha256_hex      TEXT CHECK (sha256_hex IS NULL OR sha256_hex ~ '^[0-9a-f]{64}$'),
