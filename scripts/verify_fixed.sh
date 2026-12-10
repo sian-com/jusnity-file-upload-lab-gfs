@@ -14,6 +14,8 @@ VAULT_DIR="/srv/lab_private/identity_docs"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
+# 実行ごとに変わる目印。拒否されるファイルの中身に入れ、[1] で DB のどこにも残っていないことを探すのに使う。
+RUN_TAG="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -42,10 +44,11 @@ if ! gw_port="$(docker compose port gateway 8080 2>/dev/null)" || [[ "$gw_port" 
 fi
 
 # 検査に使う無害なファイルを作る。
-python3 - "$TMP_DIR" <<'PY'
+python3 - "$TMP_DIR" "$RUN_TAG" <<'PY'
 import pathlib, struct, sys, zlib
 
 tmp = pathlib.Path(sys.argv[1])
+rejected_marker = f"LAB-VERIFY-REJECTED-{sys.argv[2]}".encode()
 
 def chunk(kind, body):
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
@@ -58,9 +61,14 @@ limit = 1024 * 1024
 (tmp / "ok.png").write_bytes(png)
 (tmp / "ok.jpg").write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00LAB-FICTIONAL-JPEG-HEADER-ONLY\xff\xd9")
 (tmp / "ok.gif").write_bytes(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;")
-(tmp / "probe.txt").write_bytes(b"LAB HARMLESS PROBE: this is plain text, not a program.\n")
+(tmp / "probe.txt").write_bytes(b"LAB HARMLESS PROBE " + rejected_marker + b": this is plain text, not a program.\n")
 (tmp / "limit.png").write_bytes(png + b"\x00" * (limit - len(png)))
-(tmp / "over.png").write_bytes(png + b"\x00" * (limit + 1 - len(png)))
+png_marked = (b"\x89PNG\r\n\x1a\n"
+              + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+              + chunk(b"tEXt", b"Comment\x00" + rejected_marker)
+              + chunk(b"IDAT", zlib.compress(b"\x00\x7f"))
+              + chunk(b"IEND", b""))
+(tmp / "over.png").write_bytes(png_marked + b"\x00" * (limit + 1 - len(png_marked)))
 (tmp / "huge.png").write_bytes(png + b"\x00" * (3 * limit - len(png)))
 (tmp / "empty.png").write_bytes(b"")
 (tmp / "planted.txt").write_bytes(b"LAB-PLANTED-TEXT: placed directly by the verification script.\n")
@@ -188,6 +196,74 @@ for rejected in demo_probe.labx photo.png.labx not_an_image.png mismatch.gif ove
   expect_json "$TMP_DIR/rej.json" '{"error": "not_found"}'
 done
 
+# 拒否されたファイルの中身（今回の目印入りの文字列ファイルと上限＋1バイトの画像）が、DB のどの表にも残っていない。
+# 利用者の表（pg_ で始まるスキーマと information_schema 以外）の bytea 列と large object は生のバイト列で、
+# 文字列・JSON の列は目印・先頭の16進・先頭の base64 で探す。対照として、DB に必ずある会員トークンが同じ探し方で見つかること。
+python3 - "$TMP_DIR" "$RUN_TAG" > "$TMP_DIR/db_search.sql" <<'PY'
+import base64, pathlib, sys
+tmp = pathlib.Path(sys.argv[1])
+marker = f"LAB-VERIFY-REJECTED-{sys.argv[2]}"
+needles = [("control", "text", None, "tok_member_taro")]
+for f in ("probe.txt", "over.png"):
+    data = (tmp / f).read_bytes()
+    head = data[:189] if len(data) > 189 else data
+    needles += [(f, "raw", marker.encode(), None), (f, "text", None, marker.lower()),
+                (f, "hex", None, data[:192].hex()), (f, "base64", None, base64.b64encode(head).decode().rstrip("=").lower())]
+lit = lambda v: "NULL" if v is None else "'" + v + "'"
+blit = lambda v: "NULL" if v is None else f"decode('{v.hex()}', 'hex')"
+values = ", ".join(f"({lit(a)}, {lit(b)}, {blit(c)}, {lit(d)})" for a, b, c, d in needles)
+print(f"""
+CREATE TEMP TABLE lab_needles (label text, kind text, nb bytea, nt text);
+INSERT INTO lab_needles VALUES {values};
+CREATE TEMP TABLE lab_hits (label text, kind text, place text);
+CREATE TEMP TABLE lab_scanned (place text);
+DO $lab$
+DECLARE c record; nd record; n bigint;
+BEGIN
+  FOR c IN SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns
+            WHERE table_schema <> 'information_schema' AND table_schema !~ '^pg_'
+              AND data_type IN ('bytea', 'text', 'character varying', 'character', 'json', 'jsonb') LOOP
+    INSERT INTO lab_scanned VALUES (c.table_schema || '.' || c.table_name || '.' || c.column_name);
+    FOR nd IN SELECT * FROM lab_needles LOOP
+      n := 0;
+      IF c.data_type = 'bytea' AND nd.nb IS NOT NULL THEN
+        EXECUTE format('SELECT count(*) FROM %I.%I WHERE position($1 in %I) > 0', c.table_schema, c.table_name, c.column_name) INTO n USING nd.nb;
+      ELSIF c.data_type <> 'bytea' AND nd.nt IS NOT NULL THEN
+        EXECUTE format('SELECT count(*) FROM %I.%I WHERE position($1 in lower(%I::text)) > 0', c.table_schema, c.table_name, c.column_name) INTO n USING nd.nt;
+      END IF;
+      IF n > 0 THEN INSERT INTO lab_hits VALUES (nd.label, nd.kind, c.table_schema || '.' || c.table_name || '.' || c.column_name); END IF;
+    END LOOP;
+  END LOOP;
+  FOR nd IN SELECT * FROM lab_needles WHERE nb IS NOT NULL LOOP
+    SELECT count(*) INTO n FROM pg_largeobject WHERE position(nd.nb in data) > 0;
+    IF n > 0 THEN INSERT INTO lab_hits VALUES (nd.label, nd.kind, 'pg_largeobject'); END IF;
+  END LOOP;
+END
+$lab$;
+SELECT json_build_object('hits', (SELECT coalesce(json_agg(h), '[]'::json) FROM lab_hits h),
+                         'scanned', (SELECT count(*) FROM lab_scanned))::jsonb::text;
+""")
+PY
+if ! db_search="$(docker compose exec -T db psql -q -t -A -v ON_ERROR_STOP=1 -U postgres -d course_portal < "$TMP_DIR/db_search.sql")"; then
+  fail "could not search the database for the bytes of rejected uploads"
+fi
+python3 - "$db_search" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1].strip().splitlines()[-1])
+except Exception as exc:
+    sys.exit(f"FAIL: unexpected database search output ({exc}): {sys.argv[1][-200:]}")
+hits = d.get("hits") or []
+if d.get("scanned", 0) < 1:
+    sys.exit("FAIL: no bytea/text column was searched in the database")
+if not any(h["label"] == "control" and h["place"] == "public.member_tokens.token" for h in hits):
+    sys.exit(f"FAIL: control value was not found by the database search (the search would prove nothing): {hits}")
+leaked = [h for h in hits if h["label"] != "control"]
+if leaked:
+    sys.exit(f"FAIL: bytes of rejected uploads were stored in the database: {leaked}")
+print(f"  db: rejected uploads not found in {d['scanned']} bytea/text columns or large objects (control value found)")
+PY
+
 # 正常系：自分の提出一覧に、受理された分だけが受理した順に並ぶ。
 curl -s -o "$TMP_DIR/list_taro.json" -m 5 -H "Authorization: Bearer tok_member_taro" "${BASE_URL}/member/homework"
 curl -s -o "$TMP_DIR/list_hana.json" -m 5 -H "Authorization: Bearer tok_member_hana" "${BASE_URL}/member/homework"
@@ -214,7 +290,7 @@ code="$(curl -s -o "$TMP_DIR/list_none.json" -w '%{http_code}' -m 5 "${BASE_URL}
 if [[ "$code" != "401" ]]; then
   fail "expected 401 for the homework list without a token, got ${code}"
 fi
-echo "PASS [1]: 4 valid images accepted under regenerated names; 12 invalid uploads rejected by the app and 1 by the gateway; lists intact."
+echo "PASS [1]: 4 valid images accepted under regenerated names; 12 invalid uploads rejected by the app and 1 by the gateway and not kept in the DB; lists intact."
 
 echo "=== [2] Layer 2 (storage & execution): outside the program area, never processed, noexec, fixed image type + nosniff ==="
 # (a) 受理した画像は、固定の画像 Content-Type ＋ nosniff で、送ったバイト列のまま返る。
